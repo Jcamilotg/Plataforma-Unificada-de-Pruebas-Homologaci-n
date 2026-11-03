@@ -58,6 +58,7 @@ def init_db():
         param_name TEXT,
         param_value TEXT,
         param_type TEXT DEFAULT 'UNKNOWN',
+        writable TEXT DEFAULT 'RO', -- Nuevo campo para Lectura/Escritura (RW/RO)
         status TEXT, -- 'PENDING', 'IN_PROGRESS', 'OK', 'FAIL'
         req_start_time REAL,
         response_ms REAL,
@@ -66,6 +67,13 @@ def init_db():
 
     CREATE INDEX IF NOT EXISTS idx_results_run_status ON test_results (run_id, status);
     """)
+    
+    # Intentar agregar la columna si la base de datos ya existía de antes
+    try:
+        cursor.execute("ALTER TABLE test_results ADD COLUMN writable TEXT DEFAULT 'RO'")
+    except sqlite3.OperationalError:
+        pass # La columna ya existe
+        
     conn.commit()
     conn.close()
 
@@ -74,14 +82,10 @@ init_db()
 
 
 # --- FUNCIONES DE SOPORTE TR-069 ---
-# Detecta el ELEMENTO SOAP Fault (<SOAP-ENV:Fault>, <cwmp:Fault>), no el texto "Fault"
-# que puede aparecer en nombres de parámetros (p.ej. Device.FaultMgmt.*)
 FAULT_RE = re.compile(r'<(?:[\w.-]+:)?Fault[\s>]')
-
 
 def is_soap_fault(xml_str):
     return bool(FAULT_RE.search(xml_str))
-
 
 def extract_serial(xml_str):
     m = re.search(r'<SerialNumber[^>]*>(.*?)</SerialNumber>', xml_str, re.DOTALL)
@@ -89,11 +93,9 @@ def extract_serial(xml_str):
         return m.group(1).strip()
     return None
 
-
 def parse_inform_url(xml_str):
     m = re.search(r'<Name>[^<]*ConnectionRequestURL</Name>\s*<Value[^>]*>(.*?)</Value>', xml_str, re.DOTALL)
     return m.group(1).strip() if m else None
-
 
 def get_serial_by_ip(ip):
     conn = get_db()
@@ -102,7 +104,6 @@ def get_serial_by_ip(ip):
     finally:
         conn.close()
     return row['serial_number'] if row else None
-
 
 def trigger_connection_request(url):
     try:
@@ -154,12 +155,10 @@ def build_get_parameter_values(param):
 
 # --- HILO ORQUESTADOR (ROBUSTO Y SIN BLOQUEOS) ---
 def orchestrator_cycle(last_request_time):
-    """Un ciclo del orquestador. Devuelve el last_request_time actualizado."""
     conn = get_db()
     try:
         cursor = conn.cursor()
 
-        # 1. Timeouts (solo de runs que siguen en TESTING_NODES)
         cursor.execute("""
             SELECT r.id, r.req_start_time
             FROM test_results r
@@ -176,43 +175,34 @@ def orchestrator_cycle(last_request_time):
                 )
                 conn.commit()
 
-        # 2. INIT -> GETTING_NAMES
         cursor.execute("SELECT id, serial_number FROM test_runs WHERE status='INIT'")
         for run in cursor.fetchall():
             cursor.execute("UPDATE test_runs SET status='GETTING_NAMES' WHERE id=?", (run['id'],))
             conn.commit()
-            dev = cursor.execute("SELECT connection_url FROM devices WHERE serial_number=?",
-                                 (run['serial_number'],)).fetchone()
+            dev = cursor.execute("SELECT connection_url FROM devices WHERE serial_number=?", (run['serial_number'],)).fetchone()
             if dev and dev['connection_url']:
                 threading.Thread(target=trigger_connection_request, args=(dev['connection_url'],)).start()
 
-        # 3. Procesar runs en TESTING_NODES
         cursor.execute("SELECT id, serial_number FROM test_runs WHERE status='TESTING_NODES'")
         runs = cursor.fetchall()
 
         for run in runs:
-            in_prog = cursor.execute("SELECT id FROM test_results WHERE run_id=? AND status='IN_PROGRESS'",
-                                     (run['id'],)).fetchone()
+            in_prog = cursor.execute("SELECT id FROM test_results WHERE run_id=? AND status='IN_PROGRESS'", (run['id'],)).fetchone()
 
             if not in_prog:
                 if time.time() - last_request_time < MIN_INTERVAL:
                     break
 
-                next_p = cursor.execute(
-                    "SELECT id FROM test_results WHERE run_id=? AND status='PENDING' ORDER BY id ASC LIMIT 1",
-                    (run['id'],)).fetchone()
+                next_p = cursor.execute("SELECT id FROM test_results WHERE run_id=? AND status='PENDING' ORDER BY id ASC LIMIT 1", (run['id'],)).fetchone()
 
                 if next_p:
                     start_t = time.time()
                     last_request_time = start_t
 
-                    cursor.execute(
-                        "UPDATE test_results SET status='IN_PROGRESS', req_start_time=?, cmd_sent=0 WHERE id=?",
-                        (start_t, next_p['id']))
+                    cursor.execute("UPDATE test_results SET status='IN_PROGRESS', req_start_time=?, cmd_sent=0 WHERE id=?", (start_t, next_p['id']))
                     conn.commit()
 
-                    dev = cursor.execute("SELECT connection_url FROM devices WHERE serial_number=?",
-                                         (run['serial_number'],)).fetchone()
+                    dev = cursor.execute("SELECT connection_url FROM devices WHERE serial_number=?", (run['serial_number'],)).fetchone()
                     if dev and dev['connection_url']:
                         threading.Thread(target=trigger_connection_request, args=(dev['connection_url'],)).start()
                 else:
@@ -243,7 +233,6 @@ def tr069_acs():
     raw_xml = request.data.decode('utf-8', errors='ignore')
     client_ip = request.remote_addr
 
-    # 1. Registrar/Actualizar dispositivo si viene Inform
     serial = extract_serial(raw_xml)
     if serial:
         conn = get_db()
@@ -267,24 +256,34 @@ def tr069_acs():
     else:
         serial = get_serial_by_ip(client_ip)
 
-    # 2. Respuestas a peticiones del CPE
     if "cwmp:Inform" in raw_xml or "<Inform>" in raw_xml:
         return Response(build_inform_response(raw_xml), content_type='text/xml')
 
     if "GetParameterNamesResponse" in raw_xml:
-        names = re.findall(r'<Name[^>]*>(.*?)</Name>', raw_xml)
-        leaves = [n for n in names if not n.endswith('.')]
-
+        # Extraemos las estructuras completas para poder leer el <Name> y el <Writable>
+        structs = re.findall(r'<ParameterInfoStruct>(.*?)</ParameterInfoStruct>', raw_xml, re.DOTALL)
+        
         if serial:
             conn = get_db()
             try:
-                run = conn.execute("SELECT id FROM test_runs WHERE serial_number=? AND status='GETTING_NAMES'",
-                                   (serial,)).fetchone()
+                run = conn.execute("SELECT id FROM test_runs WHERE serial_number=? AND status='GETTING_NAMES'", (serial,)).fetchone()
                 if run:
-                    insert_data = [(run['id'], leaf, 'PENDING', 'UNKNOWN') for leaf in leaves]
-                    conn.executemany(
-                        "INSERT INTO test_results (run_id, param_name, status, param_type) VALUES (?, ?, ?, ?)",
-                        insert_data)
+                    insert_data = []
+                    for s in structs:
+                        m_name = re.search(r'<Name[^>]*>(.*?)</Name>', s)
+                        m_writ = re.search(r'<Writable[^>]*>(.*?)</Writable>', s)
+                        
+                        if m_name:
+                            name = m_name.group(1).strip()
+                            # Solo guardar si es un parámetro hoja (no termina en punto)
+                            if not name.endswith('.'):
+                                is_writable = "RW" if m_writ and m_writ.group(1).strip().lower() in ('true', '1') else "RO"
+                                insert_data.append((run['id'], name, 'PENDING', 'UNKNOWN', is_writable))
+
+                    if insert_data:
+                        conn.executemany(
+                            "INSERT INTO test_results (run_id, param_name, status, param_type, writable) VALUES (?, ?, ?, ?, ?)",
+                            insert_data)
                     conn.execute("UPDATE test_runs SET status='TESTING_NODES' WHERE id=?", (run['id'],))
                     conn.commit()
             finally:
@@ -297,22 +296,15 @@ def tr069_acs():
         if serial:
             conn = get_db()
             try:
-                # Fault durante GETTING_NAMES -> la corrida falla
                 if soap_fault:
-                    run_names = conn.execute(
-                        "SELECT id FROM test_runs WHERE serial_number=? AND status='GETTING_NAMES'",
-                        (serial,)).fetchone()
+                    run_names = conn.execute("SELECT id FROM test_runs WHERE serial_number=? AND status='GETTING_NAMES'", (serial,)).fetchone()
                     if run_names:
                         conn.execute("UPDATE test_runs SET status='FAILED' WHERE id=?", (run_names['id'],))
                         conn.commit()
 
-                run = conn.execute("SELECT id FROM test_runs WHERE serial_number=? AND status='TESTING_NODES'",
-                                   (serial,)).fetchone()
+                run = conn.execute("SELECT id FROM test_runs WHERE serial_number=? AND status='TESTING_NODES'", (serial,)).fetchone()
                 if run:
-                    res = conn.execute(
-                        "SELECT id, param_name, req_start_time FROM test_results "
-                        "WHERE run_id=? AND status='IN_PROGRESS'",
-                        (run['id'],)).fetchone()
+                    res = conn.execute("SELECT id, param_name, req_start_time FROM test_results WHERE run_id=? AND status='IN_PROGRESS'", (run['id'],)).fetchone()
                     if res:
                         status = 'OK'
                         value = ''
@@ -329,7 +321,6 @@ def tr069_acs():
                                 value = m_f.group(1).strip() if m_f else 'FAULT'
                             p_type = 'N/A'
                         else:
-                            # Descartar respuestas tardías que pertenecen a otro nodo
                             m_n = re.search(r'<Name[^>]*>(.*?)</Name>', raw_xml)
                             if m_n and m_n.group(1).strip() != res['param_name']:
                                 return Response(status=204)
@@ -344,7 +335,7 @@ def tr069_acs():
                             else:
                                 m_v_empty = re.search(r'<Value([^>]*)/>', raw_xml)
                                 if m_v_empty:
-                                    value = ""  # Soporte para <Value/> vacío
+                                    value = ""
                                     m_t = re.search(r'xsi:type="xsd:([^"]+)"', m_v_empty.group(1))
                                     if m_t:
                                         p_type = m_t.group(1)
@@ -358,24 +349,15 @@ def tr069_acs():
                 conn.close()
         return Response(status=204)
 
-    # 3. Peticiones vacías (POST vacío)
     if not raw_xml.strip() and serial:
         conn = get_db()
         try:
-            run = conn.execute(
-                "SELECT id, status, root_node FROM test_runs "
-                "WHERE serial_number=? AND status IN ('GETTING_NAMES', 'TESTING_NODES')",
-                (serial,)).fetchone()
-
+            run = conn.execute("SELECT id, status, root_node FROM test_runs WHERE serial_number=? AND status IN ('GETTING_NAMES', 'TESTING_NODES')", (serial,)).fetchone()
             if run:
                 if run['status'] == 'GETTING_NAMES':
                     return Response(build_get_parameter_names(run['root_node']), content_type='text/xml')
-
                 elif run['status'] == 'TESTING_NODES':
-                    res = conn.execute(
-                        "SELECT id, param_name FROM test_results "
-                        "WHERE run_id=? AND status='IN_PROGRESS' AND cmd_sent=0",
-                        (run['id'],)).fetchone()
+                    res = conn.execute("SELECT id, param_name FROM test_results WHERE run_id=? AND status='IN_PROGRESS' AND cmd_sent=0", (run['id'],)).fetchone()
                     if res:
                         conn.execute("UPDATE test_results SET cmd_sent=1 WHERE id=?", (res['id'],))
                         conn.commit()
@@ -402,16 +384,13 @@ def api_start_test():
     serial = request.json.get('serial')
     conn = get_db()
     try:
-        conn.execute(
-            "UPDATE test_runs SET status='COMPLETED' WHERE serial_number=? AND status NOT IN ('COMPLETED', 'FAILED', 'STOPPED')",
-            (serial,))
+        conn.execute("UPDATE test_runs SET status='COMPLETED' WHERE serial_number=? AND status NOT IN ('COMPLETED', 'FAILED', 'STOPPED')", (serial,))
         cursor = conn.cursor()
         cursor.execute("INSERT INTO test_runs (serial_number, status) VALUES (?, 'INIT')", (serial,))
         run_id = cursor.lastrowid
         conn.commit()
     finally:
         conn.close()
-
     return jsonify({"status": "success", "run_id": run_id})
 
 
@@ -420,9 +399,7 @@ def api_stop_test():
     run_id = request.json.get('run_id')
     conn = get_db()
     try:
-        # Detenemos la prueba marcándola como 'STOPPED'
         conn.execute("UPDATE test_runs SET status='STOPPED' WHERE id=?", (run_id,))
-        # Marcamos los nodos PENDING e IN_PROGRESS como cancelados para detener la fila de procesamiento
         conn.execute("UPDATE test_results SET status='FAIL', param_value='Detenido manualmente', param_type='N/A' WHERE run_id=? AND status IN ('PENDING', 'IN_PROGRESS')", (run_id,))
         conn.commit()
     finally:
@@ -438,7 +415,6 @@ def api_delete_run():
         conn.execute("DELETE FROM test_results WHERE run_id=?", (run_id,))
         conn.execute("DELETE FROM test_runs WHERE id=?", (run_id,))
         conn.commit()
-        # Comando opcional para liberar espacio físico en SQLite
         conn.execute("VACUUM")
     finally:
         conn.close()
@@ -449,20 +425,10 @@ def api_delete_run():
 def api_history(serial):
     conn = get_db()
     try:
-        runs = conn.execute(
-            "SELECT id, root_node, status, created_at FROM test_runs WHERE serial_number=? ORDER BY id DESC",
-            (serial,)
-        ).fetchall()
-        
+        runs = conn.execute("SELECT id, root_node, status, created_at FROM test_runs WHERE serial_number=? ORDER BY id DESC", (serial,)).fetchall()
         history_list = []
         for r in runs:
-            stats = conn.execute("""
-                SELECT
-                    COUNT(*) as total,
-                    SUM(CASE WHEN status='OK' THEN 1 ELSE 0 END) as ok_count
-                FROM test_results WHERE run_id=?
-            """, (r['id'],)).fetchone()
-            
+            stats = conn.execute("SELECT COUNT(*) as total, SUM(CASE WHEN status='OK' THEN 1 ELSE 0 END) as ok_count FROM test_results WHERE run_id=?", (r['id'],)).fetchone()
             history_list.append({
                 "id": r['id'],
                 "status": r['status'],
@@ -493,12 +459,8 @@ def api_test_status(run_id):
             FROM test_results WHERE run_id=?
         """, (run_id,)).fetchone()
 
-        done_results = conn.execute(
-            "SELECT * FROM test_results WHERE run_id=? AND status IN ('OK', 'FAIL') ORDER BY id DESC LIMIT 50",
-            (run_id,)).fetchall()
-        in_progress_res = conn.execute(
-            "SELECT * FROM test_results WHERE run_id=? AND status='IN_PROGRESS' LIMIT 1",
-            (run_id,)).fetchall()
+        done_results = conn.execute("SELECT * FROM test_results WHERE run_id=? AND status IN ('OK', 'FAIL') ORDER BY id DESC LIMIT 50", (run_id,)).fetchall()
+        in_progress_res = conn.execute("SELECT * FROM test_results WHERE run_id=? AND status='IN_PROGRESS' LIMIT 1", (run_id,)).fetchall()
     finally:
         conn.close()
 
@@ -522,38 +484,36 @@ def download_csv(run_id):
     conn = get_db()
     try:
         results = conn.execute(
-            "SELECT param_name, param_value, param_type, response_ms, status "
+            "SELECT param_name, param_value, param_type, writable, response_ms, status "
             "FROM test_results WHERE run_id=? ORDER BY param_name",
             (run_id,)).fetchall()
     finally:
         conn.close()
 
     si = io.StringIO()
-    # Adding utf-8-sig to correctly show special characters in Excel (BOM)
     si.write('\ufeff')
     cw = csv.writer(si)
-    cw.writerow(
-        ['Nodo / Parámetro', 'Tipo de Parámetro', 'Valor Obtenido', 'Tiempo de Respuesta Completo (ms)', 'Estado'])
+    # Se agregó la columna Permiso (RW/RO) al encabezado
+    cw.writerow(['Nodo / Parámetro', 'Permiso', 'Tipo de Parámetro', 'Valor Obtenido', 'Tiempo de Respuesta Completo (ms)', 'Estado'])
 
     for r in results:
-        cw.writerow(
-            [r['param_name'], r['param_type'], r['param_value'],
-             round(r['response_ms'], 2) if r['response_ms'] is not None else '',
-             r['status']])
+        cw.writerow([
+            r['param_name'], 
+            r['writable'], # Nuevo valor
+            r['param_type'], 
+            r['param_value'],
+            round(r['response_ms'], 2) if r['response_ms'] is not None else '',
+            r['status']
+        ])
 
-    return Response(si.getvalue(), mimetype="text/csv",
-                    headers={"Content-Disposition": f"attachment;filename=homologacion_completa_run_{run_id}.csv"})
+    return Response(si.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment;filename=homologacion_completa_run_{run_id}.csv"})
 
 
 @app.route('/api/active_run/<serial>')
 def api_active_run(serial):
     conn = get_db()
     try:
-        run = conn.execute(
-            "SELECT id FROM test_runs WHERE serial_number=? AND status IN ('INIT', 'GETTING_NAMES', 'TESTING_NODES') "
-            "ORDER BY id DESC LIMIT 1",
-            (serial,)
-        ).fetchone()
+        run = conn.execute("SELECT id FROM test_runs WHERE serial_number=? AND status IN ('INIT', 'GETTING_NAMES', 'TESTING_NODES') ORDER BY id DESC LIMIT 1", (serial,)).fetchone()
     finally:
         conn.close()
     if run:
@@ -647,13 +607,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                 <tr>
                                     <th>Estado</th>
                                     <th>Nodo Evaluado</th>
+                                    <th>Acceso</th>
                                     <th>Tipo</th>
                                     <th>Valor Obtenido</th>
                                     <th>Tiempo Total (ms)</th>
                                 </tr>
                             </thead>
                             <tbody id="tablaResultados">
-                                <tr><td colspan="5" class="text-center py-3 text-muted">No hay datos todavía.</td></tr>
+                                <tr><td colspan="6" class="text-center py-3 text-muted">No hay datos todavía.</td></tr>
                             </tbody>
                         </table>
                     </div>
@@ -821,14 +782,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 return `<tr class="table-warning">
                     <td><span class="badge bg-warning text-dark"><span class="spinner-border spinner-border-sm me-1"></span>Evaluando...</span></td>
                     <td style="word-break: break-all; font-size: 0.85rem; font-family: monospace;">${escapeHtml(r.param_name)}</td>
-                    <td>-</td><td>-</td><td>-</td>
+                    <td>-</td><td>-</td><td>-</td><td>-</td>
                 </tr>`;
             }
             const bg = r.status === 'OK' ? 'bg-success' : 'bg-danger';
             const val = escapeHtml(r.param_value);
+            const rw_badge = r.writable === 'RW' ? '<span class="badge bg-primary">RW</span>' : '<span class="badge bg-secondary">RO</span>';
             return `<tr>
                 <td><span class="badge ${bg}">${escapeHtml(r.status)}</span></td>
                 <td style="word-break: break-all; font-size: 0.85rem; font-family: monospace;">${escapeHtml(r.param_name)}</td>
+                <td>${rw_badge}</td>
                 <td>${escapeHtml(r.param_type) || '-'}</td>
                 <td style="max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.9rem;" title="${val}">${val || '-'}</td>
                 <td class="fw-bold ${r.status === 'FAIL' ? 'text-danger' : ''}">${r.response_ms !== null && r.response_ms !== undefined ? r.response_ms.toFixed(1) : '-'}</td>
