@@ -8,9 +8,11 @@ app = Flask(__name__)
 SERVER_IP = "192.168.35.9"
 
 # --- DEFINICIÓN DE SERVICIOS Y NODOS DE RED SAGEMCOM ---
+# Nota: el campo "id" ya no se usa para el DOM (se usa loop.index en la plantilla),
+# así que puede repetirse sin romper el estado de las tarjetas.
 SERVICES = [
     {
-        "id": "acs",
+        "id": "acs-ipv4",
         "name": "Servidor ACS IPv4 TR-069",
         "host": SERVER_IP,
         "port": 9034,
@@ -21,9 +23,8 @@ SERVICES = [
         "pass": None,
         "description": "IPv4 Gestión, provisión, informes y Connection Request de CPEs bajo protocolo TR-069/CWMP."
     },
-
     {
-        "id": "acs",
+        "id": "acs-ipv6",
         "name": "Servidor ACS IPv6 TR-069",
         "host": SERVER_IP,
         "port": 9002,
@@ -34,7 +35,18 @@ SERVICES = [
         "pass": None,
         "description": "IPv6 Gestión, provisión, informes y Connection Request de CPEs bajo protocolo TR-069/CWMP."
     },
-
+    {
+        "id": "acs-tree",
+        "name": "TR69 Nodos Tree",
+        "host": SERVER_IP,
+        "port": 9003,
+        "url": f"http://{SERVER_IP}:9003",
+        "icon": "bi-router-fill",
+        "color": "primary",
+        "user": None,
+        "pass": None,
+        "description": "TR69 Nodos Tree"
+    },
     {
         "id": "monitoreo",
         "name": "Monitoreo de CPE",
@@ -120,7 +132,7 @@ SERVICES = [
         "description": "Gestor grafico de reservaciones DHCP (MAC/IP), compilador DOCSIS (docsis -p) y repositorio TFTP."
     },
     {
-        "id": "provisioner",
+        "id": "ssh-log",
         "name": "SSH LOG",
         "host": SERVER_IP,
         "port": 9001,
@@ -131,8 +143,8 @@ SERVICES = [
         "pass": None,
         "description": "Monitor SSH de logs con palabras claves"
     },
-{
-        "id": "Exploit",
+    {
+        "id": "exploit",
         "name": "Nmap y Exploit",
         "host": SERVER_IP,
         "port": 9039,
@@ -143,10 +155,9 @@ SERVICES = [
         "pass": None,
         "description": "Nmap Puertos y Exploit"
     },
-
-{
-        "id": "IA",
-        "name": "IA",
+    {
+        "id": "ia",
+        "name": "Ollama IA",
         "host": SERVER_IP,
         "port": 3001,
         "url": f"http://{SERVER_IP}:3001",
@@ -154,7 +165,7 @@ SERVICES = [
         "color": "primary",
         "user": None,
         "pass": None,
-        "description": "Nmap Puertos y Exploit"
+        "description": "Ollama IA"
     }
 ]
 
@@ -267,9 +278,9 @@ HTML_TEMPLATE = """
                             <div class="icon-box bg-{{ s.color }} bg-opacity-20 text-{{ s.color }}">
                                 <i class="bi {{ s.icon }}"></i>
                             </div>
-                            <span class="badge bg-dark border border-secondary px-2 py-1 font-monospace" id="status-badge-{{ s.id }}">
-                                <span class="status-dot dot-checking" id="dot-{{ s.id }}"></span>
-                                <span id="text-{{ s.id }}">Verificando...</span>
+                            <span class="badge bg-dark border border-secondary px-2 py-1 font-monospace" id="status-badge-{{ loop.index }}">
+                                <span class="status-dot dot-checking" id="dot-{{ loop.index }}"></span>
+                                <span id="text-{{ loop.index }}">Verificando...</span>
                             </span>
                         </div>
                         <h5 class="fw-bold text-white mb-1">{{ s.name }}</h5>
@@ -347,34 +358,48 @@ HTML_TEMPLATE = """
         setInterval(updateClock, 1000);
         updateClock();
 
-        // Verificación de estado de los servicios (HealthCheck multihost/puerto)
-        function checkServiceStatus(id, host, port) {
-            fetch('/api/check_port?host=' + encodeURIComponent(host) + '&port=' + port)
-                .then(res => res.json())
-                .then(data => {
-                    const dot = document.getElementById('dot-' + id);
-                    const text = document.getElementById('text-' + id);
+        // Estado visual de una tarjeta
+        function setStatus(id, state) {
+            const dot = document.getElementById('dot-' + id);
+            const text = document.getElementById('text-' + id);
+            if (!dot || !text) return;
 
-                    if (data.online) {
-                        dot.className = "status-dot dot-online";
-                        text.textContent = "ONLINE";
-                        text.style.color = "#10b981";
-                    } else {
-                        dot.className = "status-dot dot-offline";
-                        text.textContent = "OFFLINE";
-                        text.style.color = "#ef4444";
-                    }
+            if (state === 'online') {
+                dot.className = "status-dot dot-online";
+                text.textContent = "ONLINE";
+                text.style.color = "#10b981";
+            } else if (state === 'offline') {
+                dot.className = "status-dot dot-offline";
+                text.textContent = "OFFLINE";
+                text.style.color = "#ef4444";
+            } else {
+                dot.className = "status-dot dot-offline";
+                text.textContent = "ERROR";
+                text.style.color = "#f59e0b";
+            }
+        }
+
+        // Verificación de estado de los servicios (HealthCheck multihost/puerto)
+        // Con timeout de 5 s: ninguna tarjeta puede quedarse en "Verificando..."
+        function checkServiceStatus(id, host, port) {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 5000);
+
+            fetch('/api/check_port?host=' + encodeURIComponent(host) + '&port=' + port, { signal: ctrl.signal })
+                .then(res => {
+                    if (!res.ok) throw new Error('HTTP ' + res.status);
+                    return res.json();
                 })
-                .catch(() => {
-                    document.getElementById('dot-' + id).className = "status-dot dot-offline";
-                    document.getElementById('text-' + id).textContent = "ERROR";
-                });
+                .then(data => setStatus(id, data.online ? 'online' : 'offline'))
+                .catch(() => setStatus(id, 'error'))
+                .finally(() => clearTimeout(timer));
         }
 
         // Ejecutar chequeo de estado de todos los equipos al cargar y cada 15 segundos
+        // (se usa loop.index como identificador único de cada tarjeta)
         function runAllStatusChecks() {
             {% for s in services %}
-            checkServiceStatus('{{ s.id }}', '{{ s.host }}', {{ s.port }});
+            checkServiceStatus('{{ loop.index }}', '{{ s.host }}', {{ s.port }});
             {% endfor %}
         }
         runAllStatusChecks();
@@ -457,5 +482,5 @@ def api_ping():
 
 
 if __name__ == '__main__':
-    print(f"🚀 Iniciando Portal Principal SAGEMCOM en puerto 80 (http://{SERVER_IP})...")
+    print(f"🚀 Iniciando Portal Principal SAGEMCOM en puerto 9000 (http://{SERVER_IP}:9000)...")
     app.run(host='0.0.0.0', port=9000, debug=True)
