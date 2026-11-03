@@ -421,6 +421,32 @@ def api_delete_run():
     return jsonify({"status": "success", "message": "Auditoría eliminada."})
 
 
+@app.route('/api/delete_cpe', methods=['POST'])
+def api_delete_cpe():
+    serial = request.json.get('serial')
+    conn = get_db()
+    try:
+        # 1. Identificamos todas las pruebas (runs) del dispositivo
+        runs = conn.execute("SELECT id FROM test_runs WHERE serial_number=?", (serial,)).fetchall()
+
+        # 2. Borramos todos los resultados asociados a esas pruebas
+        for run in runs:
+            conn.execute("DELETE FROM test_results WHERE run_id=?", (run['id'],))
+
+        # 3. Borramos el registro de las pruebas en sí
+        conn.execute("DELETE FROM test_runs WHERE serial_number=?", (serial,))
+
+        # 4. Borramos el dispositivo de la tabla principal
+        conn.execute("DELETE FROM devices WHERE serial_number=?", (serial,))
+
+        conn.commit()
+        conn.execute("VACUUM")  # Compacta la base de datos para liberar el espacio físico
+    finally:
+        conn.close()
+    return jsonify(
+        {"status": "success", "message": f"El CPE {serial} y todos sus datos fueron eliminados correctamente."})
+
+
 @app.route('/api/history/<serial>')
 def api_history(serial):
     conn = get_db()
@@ -555,7 +581,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         </div>
                         <button class="btn btn-primary w-100 fw-bold py-2 mb-2" onclick="iniciarTest()">▶ Iniciar Nueva Auditoría</button>
                         <button id="btnDetener" class="btn btn-danger w-100 fw-bold py-2 d-none" onclick="detenerTest()">⏸ Detener Auditoría Actual</button>
-                        
+                        <button id="btnEliminarCPE" class="btn btn-outline-danger w-100 fw-bold py-2 mt-2" onclick="eliminarCPE()">🗑 Eliminar CPE Completamente</button>
                         <hr class="my-4">
                         <h6 class="fw-bold mb-3">Historial de Auditorías</h6>
                         <div id="historialContainer" style="max-height: 250px; overflow-y: auto;">
@@ -715,6 +741,52 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     document.getElementById('btnDescargar').classList.add('d-none');
                 }
                 cargarHistorial(serial);
+            });
+        }
+
+        function eliminarCPE() {
+            const serial = document.getElementById('serialSelect').value;
+            if (!serial) return alert("Seleccione un dispositivo primero.");
+            
+            // Confirmación de seguridad
+            if(!confirm(`¿Estás TOTALMENTE SEGURO de eliminar el dispositivo ${serial}? Esto borrará su registro, su IP, todas sus auditorías y todos los resultados de la base de datos. ESTO NO SE PUEDE DESHACER.`)) return;
+            
+            // Llamada a la nueva ruta en Python
+            fetch('/api/delete_cpe', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({serial: serial})
+            }).then(r => r.json()).then(data => {
+                alert(data.message);
+                
+                // Detener cualquier sondeo de monitoreo activo
+                if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+                currentRunId = null;
+                
+                // Resetear elementos de la interfaz a 0
+                document.getElementById('btnDetener').classList.add('d-none');
+                document.getElementById('btnDescargar').classList.add('d-none');
+                document.getElementById('tablaResultados').innerHTML = '<tr><td colspan="6" class="text-center py-3 text-muted">No hay datos todavía.</td></tr>';
+                document.getElementById('testStatus').textContent = 'Esperando...';
+                document.getElementById('testStatus').className = 'badge bg-secondary';
+                document.getElementById('rootNodeBadge').textContent = 'Raíz: N/A';
+                document.getElementById('progressBar').style.width = '0%';
+                document.getElementById('progressBar').textContent = '0% Completado';
+                document.getElementById('stTotal').textContent = '0';
+                document.getElementById('stOk').textContent = '0';
+                document.getElementById('stFail').textContent = '0';
+                document.getElementById('stAvg').textContent = '0 ms';
+                document.getElementById('historialContainer').innerHTML = '<div class="text-muted small">Seleccione un CPE para ver su historial...</div>';
+                
+                // Resetear Gráficos
+                chartBar.data.labels = [];
+                chartBar.data.datasets[0].data = [];
+                chartBar.update('none');
+                chartPie.data.datasets[0].data = [0,0,1];
+                chartPie.update();
+                
+                // Refrescar el selector (el equipo ya no aparecerá)
+                cargarDispositivos();
             });
         }
 
