@@ -1,9 +1,14 @@
+import os
+import sys
 import time
 import sqlite3
+import datetime
 import threading
+import json
 import re
 import csv
 import io
+from urllib.parse import urlparse
 from flask import Flask, request, jsonify, render_template_string, Response
 import requests
 from requests.auth import HTTPDigestAuth
@@ -43,7 +48,7 @@ def init_db():
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         serial_number TEXT,
         root_node TEXT DEFAULT 'AUTO',
-        status TEXT, -- 'INIT', 'GETTING_NAMES', 'TESTING_NODES', 'COMPLETED', 'FAILED'
+        status TEXT, -- 'INIT', 'GETTING_NAMES', 'TESTING_NODES', 'COMPLETED', 'FAILED', 'STOPPED'
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
 
@@ -398,7 +403,7 @@ def api_start_test():
     conn = get_db()
     try:
         conn.execute(
-            "UPDATE test_runs SET status='COMPLETED' WHERE serial_number=? AND status NOT IN ('COMPLETED', 'FAILED')",
+            "UPDATE test_runs SET status='COMPLETED' WHERE serial_number=? AND status NOT IN ('COMPLETED', 'FAILED', 'STOPPED')",
             (serial,))
         cursor = conn.cursor()
         cursor.execute("INSERT INTO test_runs (serial_number, status) VALUES (?, 'INIT')", (serial,))
@@ -408,6 +413,66 @@ def api_start_test():
         conn.close()
 
     return jsonify({"status": "success", "run_id": run_id})
+
+
+@app.route('/api/stop_test', methods=['POST'])
+def api_stop_test():
+    run_id = request.json.get('run_id')
+    conn = get_db()
+    try:
+        # Detenemos la prueba marcándola como 'STOPPED'
+        conn.execute("UPDATE test_runs SET status='STOPPED' WHERE id=?", (run_id,))
+        # Marcamos los nodos PENDING e IN_PROGRESS como cancelados para detener la fila de procesamiento
+        conn.execute("UPDATE test_results SET status='FAIL', param_value='Detenido manualmente', param_type='N/A' WHERE run_id=? AND status IN ('PENDING', 'IN_PROGRESS')", (run_id,))
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"status": "success", "message": "Auditoría detenida."})
+
+
+@app.route('/api/delete_run', methods=['POST'])
+def api_delete_run():
+    run_id = request.json.get('run_id')
+    conn = get_db()
+    try:
+        conn.execute("DELETE FROM test_results WHERE run_id=?", (run_id,))
+        conn.execute("DELETE FROM test_runs WHERE id=?", (run_id,))
+        conn.commit()
+        # Comando opcional para liberar espacio físico en SQLite
+        conn.execute("VACUUM")
+    finally:
+        conn.close()
+    return jsonify({"status": "success", "message": "Auditoría eliminada."})
+
+
+@app.route('/api/history/<serial>')
+def api_history(serial):
+    conn = get_db()
+    try:
+        runs = conn.execute(
+            "SELECT id, root_node, status, created_at FROM test_runs WHERE serial_number=? ORDER BY id DESC",
+            (serial,)
+        ).fetchall()
+        
+        history_list = []
+        for r in runs:
+            stats = conn.execute("""
+                SELECT
+                    COUNT(*) as total,
+                    SUM(CASE WHEN status='OK' THEN 1 ELSE 0 END) as ok_count
+                FROM test_results WHERE run_id=?
+            """, (r['id'],)).fetchone()
+            
+            history_list.append({
+                "id": r['id'],
+                "status": r['status'],
+                "created_at": r['created_at'],
+                "total": stats['total'] or 0,
+                "ok": stats['ok_count'] or 0
+            })
+    finally:
+        conn.close()
+    return jsonify(history_list)
 
 
 @app.route('/api/test_status/<int:run_id>')
@@ -464,6 +529,8 @@ def download_csv(run_id):
         conn.close()
 
     si = io.StringIO()
+    # Adding utf-8-sig to correctly show special characters in Excel (BOM)
+    si.write('\ufeff')
     cw = csv.writer(si)
     cw.writerow(
         ['Nodo / Parámetro', 'Tipo de Parámetro', 'Valor Obtenido', 'Tiempo de Respuesta Completo (ms)', 'Estado'])
@@ -498,6 +565,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="es">
 <head>
     <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Homologador Árbol Completo TR-069</title>
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css">
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
@@ -512,9 +580,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         .progress-bar-animated { transition: width 0.5s ease-in-out; }
     </style>
 </head>
-<body class="p-4">
+<body class="p-3 p-md-4">
     <div class="container-fluid">
-        <h2 class="mb-4 fw-bold text-dark">Auditoría TR-069: Árbol Completo (CR por Nodo)</h2>
+        <h2 class="mb-4 fw-bold text-dark">Auditoría TR-069: Árbol Completo</h2>
 
         <div class="row g-4">
             <div class="col-md-3">
@@ -524,17 +592,23 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <div class="mb-3">
                             <label class="form-label fw-bold">Dispositivo (Serial):</label>
                             <select id="serialSelect" class="form-select"></select>
-                            <small class="text-muted mt-2 d-block">El nodo raíz se detectará automáticamente del Inform.</small>
                         </div>
-                        <button class="btn btn-primary w-100 fw-bold py-2" onclick="iniciarTest()">▶ Iniciar Auditoría Completa</button>
+                        <button class="btn btn-primary w-100 fw-bold py-2 mb-2" onclick="iniciarTest()">▶ Iniciar Nueva Auditoría</button>
+                        <button id="btnDetener" class="btn btn-danger w-100 fw-bold py-2 d-none" onclick="detenerTest()">⏸ Detener Auditoría Actual</button>
+                        
+                        <hr class="my-4">
+                        <h6 class="fw-bold mb-3">Historial de Auditorías</h6>
+                        <div id="historialContainer" style="max-height: 250px; overflow-y: auto;">
+                            <div class="text-muted small">Seleccione un CPE para ver su historial...</div>
+                        </div>
                     </div>
                 </div>
             </div>
 
             <div class="col-md-9">
                 <div class="card h-100">
-                    <div class="header-bg d-flex justify-content-between align-items-center">
-                        <span>2. Monitoreo en Tiempo Real | URL ACS: http://192.168.35.9:9003/TR069ACS</span>
+                    <div class="header-bg d-flex justify-content-between align-items-center flex-wrap">
+                        <span class="mb-2 mb-md-0">2. Monitoreo | ACS: http://192.168.35.9:9003/TR069ACS</span>
                         <div>
                             <span id="testStatus" class="badge bg-secondary">Esperando...</span>
                             <span id="rootNodeBadge" class="badge bg-info text-dark ms-2">Raíz: N/A</span>
@@ -558,7 +632,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         </div>
 
                         <div class="mt-3 text-end">
-                            <a id="btnDescargar" href="#" class="btn btn-success d-none fw-bold px-4 py-2">⬇ Descargar Reporte CSV Final</a>
+                            <a id="btnDescargar" href="#" class="btn btn-success d-none fw-bold px-4 py-2">⬇ Descargar Reporte CSV (Prueba en curso)</a>
                         </div>
                     </div>
                 </div>
@@ -591,7 +665,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <script>
         let currentRunId = null;
         let chartPie, chartBar;
-        let pollGen = 0;      // token para evitar bucles de polling duplicados
+        let pollGen = 0;
         let pollTimer = null;
 
         function escapeHtml(s) {
@@ -625,7 +699,61 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     opt.textContent = sn;
                     sel.appendChild(opt);
                 });
-                if (sel.value) consultarPruebaActiva(sel.value);
+                if (sel.value) {
+                    consultarPruebaActiva(sel.value);
+                    cargarHistorial(sel.value);
+                }
+            });
+        }
+
+        function cargarHistorial(serial) {
+            fetch(`/api/history/${encodeURIComponent(serial)}`).then(r => r.json()).then(data => {
+                const container = document.getElementById('historialContainer');
+                container.innerHTML = '';
+                
+                if(data.length === 0) {
+                    container.innerHTML = '<div class="text-muted small">No hay pruebas guardadas.</div>';
+                    return;
+                }
+                
+                data.forEach(run => {
+                    let bgStatus = run.status === 'COMPLETED' ? 'success' : (run.status === 'STOPPED' || run.status === 'FAILED' ? 'danger' : 'warning');
+                    
+                    container.innerHTML += `
+                        <div class="card mb-2 bg-light border-0 shadow-sm">
+                            <div class="card-body p-2 small">
+                                <div class="d-flex justify-content-between mb-1">
+                                    <span class="fw-bold">Run #${run.id}</span>
+                                    <span class="badge bg-${bgStatus}">${run.status}</span>
+                                </div>
+                                <div class="text-muted mb-2">${run.created_at}</div>
+                                <div>Nodos OK: ${run.ok} / ${run.total}</div>
+                                <div class="mt-2 d-flex gap-1">
+                                    <a href="/api/download_csv/${run.id}" class="btn btn-sm btn-success w-50 py-1" style="font-size: 0.75rem;">⬇ CSV</a>
+                                    <button class="btn btn-sm btn-outline-danger w-50 py-1" style="font-size: 0.75rem;" onclick="eliminarPrueba(${run.id})">🗑 Borrar</button>
+                                </div>
+                            </div>
+                        </div>
+                    `;
+                });
+            });
+        }
+
+        function eliminarPrueba(run_id) {
+            if(!confirm(`¿Estás seguro de eliminar todo el registro y reporte de la prueba #${run_id}? Esto liberará espacio en disco y no se puede deshacer.`)) return;
+            
+            fetch('/api/delete_run', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({run_id: run_id})
+            }).then(r => r.json()).then(data => {
+                const serial = document.getElementById('serialSelect').value;
+                if(currentRunId === run_id) {
+                    if (pollTimer) clearTimeout(pollTimer);
+                    currentRunId = null;
+                    document.getElementById('btnDescargar').classList.add('d-none');
+                }
+                cargarHistorial(serial);
             });
         }
 
@@ -635,14 +763,36 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     currentRunId = data.run_id;
                     document.getElementById('btnDescargar').href = `/api/download_csv/${currentRunId}`;
                     document.getElementById('btnDescargar').classList.remove('d-none');
+                    document.getElementById('btnDetener').classList.remove('d-none');
                     monitorearTest();
+                } else {
+                    document.getElementById('btnDetener').classList.add('d-none');
                 }
             });
         }
 
         document.getElementById('serialSelect').addEventListener('change', function() {
+            if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+            currentRunId = null;
+            document.getElementById('btnDetener').classList.add('d-none');
+            document.getElementById('btnDescargar').classList.add('d-none');
             consultarPruebaActiva(this.value);
+            cargarHistorial(this.value);
         });
+
+        function detenerTest() {
+            if(!currentRunId) return;
+            if(!confirm("¿Estás seguro de que quieres detener la auditoría en curso? Los nodos pendientes se marcarán como cancelados.")) return;
+            
+            fetch('/api/stop_test', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({run_id: currentRunId})
+            }).then(r => r.json()).then(data => {
+                document.getElementById('btnDetener').classList.add('d-none');
+                cargarHistorial(document.getElementById('serialSelect').value);
+            });
+        }
 
         function iniciarTest() {
             const serial = document.getElementById('serialSelect').value;
@@ -656,10 +806,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 currentRunId = data.run_id;
                 document.getElementById('btnDescargar').href = `/api/download_csv/${currentRunId}`;
                 document.getElementById('btnDescargar').classList.remove('d-none');
+                document.getElementById('btnDetener').classList.remove('d-none');
                 document.getElementById('tablaResultados').innerHTML = '';
                 chartBar.data.labels = [];
                 chartBar.data.datasets[0].data = [];
                 chartBar.update('none');
+                cargarHistorial(serial);
                 monitorearTest();
             });
         }
@@ -695,7 +847,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 document.getElementById('testStatus').textContent = data.status;
                 let bgClass = 'bg-warning';
                 if (data.status === 'COMPLETED') bgClass = 'bg-success';
-                if (data.status === 'FAILED') bgClass = 'bg-danger';
+                if (data.status === 'FAILED' || data.status === 'STOPPED') { bgClass = 'bg-danger'; document.getElementById('btnDetener').classList.add('d-none'); }
                 if (data.status === 'GETTING_NAMES') bgClass = 'bg-info text-dark';
                 document.getElementById('testStatus').className = `badge ${bgClass}`;
                 document.getElementById('rootNodeBadge').textContent = `Raíz: ${data.root}`;
@@ -735,11 +887,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     }
                 }
 
-                if (data.status !== 'COMPLETED' && data.status !== 'FAILED') {
+                if (data.status !== 'COMPLETED' && data.status !== 'FAILED' && data.status !== 'STOPPED') {
                     pollTimer = setTimeout(monitorearTest, 1000);
                 } else if (data.status === 'COMPLETED') {
                     pb.style.width = '100%';
                     pb.textContent = '¡Homologación Finalizada (100%)!';
+                    document.getElementById('btnDetener').classList.add('d-none');
+                    cargarHistorial(document.getElementById('serialSelect').value);
+                } else if (data.status === 'STOPPED') {
+                    cargarHistorial(document.getElementById('serialSelect').value);
                 }
             }).catch(() => {
                 if (gen === pollGen) pollTimer = setTimeout(monitorearTest, 3000);
