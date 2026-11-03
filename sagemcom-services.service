@@ -1,0 +1,14 @@
+[Unit]
+Description=Servicios Python de Sagemcom Lab
+After=network.target apache2.service
+
+[Service]
+Type=forking
+ExecStart=/home/sagemcom/script/start_services.sh
+User=root
+WorkingDirectory=/home/sagemcom/script
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
