@@ -383,7 +383,11 @@ def orchestrator_cycle(last_request_time):
                                                WHERE ref.is_mandatory = 1
                                                  AND NOT EXISTS (
                                                      SELECT 1 FROM test_results res 
-                                                     WHERE res.run_id = ? AND res.param_name = ref.param_name
+                                                     WHERE res.run_id = ?
+                                                        AND (
+                                                            res.param_name = ref.param_name 
+                                                            OR res.param_name LIKE REPLACE(REPLACE(REPLACE(ref.param_name, '.X.', '.%.'), '.{i}.', '.%.'), '.i.', '.%.')
+                                                        )
                                                  )
                                            ''', (run['id'], run['id']))
                     else:
@@ -396,7 +400,11 @@ def orchestrator_cycle(last_request_time):
                                                  AND ref.is_mandatory = 1
                                                  AND NOT EXISTS (
                                                      SELECT 1 FROM test_results res 
-                                                     WHERE res.run_id = ? AND res.param_name = ref.param_name
+                                                     WHERE res.run_id = ?
+                                                        AND (
+                                                            res.param_name = ref.param_name 
+                                                            OR res.param_name LIKE REPLACE(REPLACE(REPLACE(ref.param_name, '.X.', '.%.'), '.{i}.', '.%.'), '.i.', '.%.')
+                                                        )
                                                  )
                                            ''', (run['id'], profile_to_check, run['id']))
 
