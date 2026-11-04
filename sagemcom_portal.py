@@ -1,5 +1,6 @@
 import socket
 import subprocess
+import time
 from flask import Flask, render_template_string, request, jsonify
 
 app = Flask(__name__)
@@ -169,7 +170,7 @@ SERVICES = [
     }
 ]
 
-# --- PLANTILLA HTML5 / BOOTSTRAP 5 / NEON DARK THEME ---
+# --- PLANTILLA HTML5 / BOOTSTRAP 5 / MATRIX NEON THEME ---
 HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="es">
@@ -182,29 +183,75 @@ HTML_TEMPLATE = """
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.0/font/bootstrap-icons.css">
     <style>
         body {
-            background: linear-gradient(135deg, #0b132b 0%, #1c2541 50%, #0f172a 100%);
-            color: #f8fafc;
+            /* Fondo transparente para dejar ver el canvas de Matrix */
+            background-color: transparent !important;
+            color: #e2e8f0;
             min-height: 100vh;
-            font-family: system-ui, -apple-system, sans-serif;
+            font-family: 'Courier New', Courier, monospace;
+            overflow-x: hidden;
         }
+
+        /* Lluvia Matrix Background */
+        #matrixCanvas {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            z-index: -1;
+            background: #000;
+        }
+
+        /* Envoltura para darle oscuridad y contraste sobre la lluvia matrix */
+        .main-wrapper {
+            background: rgba(0, 0, 0, 0.65);
+            min-height: 100vh;
+            width: 100%;
+        }
+
+        /* Títulos iluminados */
+        .neon-title {
+            color: #0f0;
+            text-shadow: 0 0 10px #0f0, 0 0 20px #0f0;
+            letter-spacing: 2px;
+        }
+
         .navbar-brand-custom {
-            font-weight: 800;
-            letter-spacing: 1.5px;
-            color: #38bdf8;
+            font-weight: 900;
+            letter-spacing: 2px;
+            color: #0f0;
+            text-shadow: 0 0 8px #0f0;
             font-size: 1.6rem;
         }
+
+        /* Animación continua de flotación para tarjetas */
+        @keyframes float {
+            0% { transform: translateY(0px); }
+            50% { transform: translateY(-8px); }
+            100% { transform: translateY(0px); }
+        }
+
         .card-tool {
-            background: rgba(30, 41, 59, 0.7);
-            border: 1px solid #334155;
-            border-radius: 14px;
-            backdrop-filter: blur(8px);
+            background: rgba(0, 15, 0, 0.75);
+            border: 1px solid rgba(0, 255, 0, 0.4);
+            border-radius: 12px;
+            backdrop-filter: blur(6px);
             transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+            animation: float 6s ease-in-out infinite;
+            box-shadow: 0 0 15px rgba(0, 255, 0, 0.15);
         }
+
+        /* Desfase de animación para que no todas floten al mismo tiempo */
+        .card-tool:nth-child(even) { animation-delay: 1.5s; }
+        .card-tool:nth-child(3n) { animation-delay: 3s; }
+
         .card-tool:hover {
-            transform: translateY(-6px);
-            border-color: #38bdf8;
-            box-shadow: 0 10px 25px -5px rgba(56, 189, 248, 0.25);
+            transform: scale(1.03) translateY(-10px);
+            border-color: #0f0;
+            box-shadow: 0 0 25px rgba(0, 255, 0, 0.6);
+            z-index: 10;
         }
+
         .icon-box {
             width: 55px;
             height: 55px;
@@ -213,139 +260,247 @@ HTML_TEMPLATE = """
             align-items: center;
             justify-content: center;
             font-size: 1.8rem;
+            text-shadow: 0 0 8px currentColor;
         }
+
+        /* Puntos de estado LED brillantes */
         .status-dot {
-            height: 10px;
-            width: 10px;
+            height: 12px;
+            width: 12px;
             border-radius: 50%;
             display: inline-block;
-            margin-right: 6px;
+            margin-right: 8px;
         }
-        .dot-checking { background-color: #f59e0b; box-shadow: 0 0 8px #f59e0b; }
-        .dot-online { background-color: #10b981; box-shadow: 0 0 8px #10b981; }
-        .dot-offline { background-color: #ef4444; box-shadow: 0 0 8px #ef4444; }
+        .dot-checking { background-color: #f59e0b; box-shadow: 0 0 12px #f59e0b, 0 0 20px #f59e0b; }
+        .dot-online { background-color: #10b981; box-shadow: 0 0 12px #10b981, 0 0 20px #10b981; }
+        .dot-offline { background-color: #ef4444; box-shadow: 0 0 12px #ef4444, 0 0 20px #ef4444; }
+
+        /* EFECTOS NEÓN EXTREMOS PARA LOS ENLACES/BOTONES */
+        .btn-outline-primary { color: #0ff; border-color: #0ff; box-shadow: 0 0 10px #0ff, inset 0 0 5px #0ff; text-shadow: 0 0 5px #0ff; }
+        .btn-outline-primary:hover { background: #0ff; color: #000; box-shadow: 0 0 25px #0ff, inset 0 0 15px #0ff; text-shadow: none; font-weight: bold; }
+
+        .btn-outline-success { color: #0f0; border-color: #0f0; box-shadow: 0 0 10px #0f0, inset 0 0 5px #0f0; text-shadow: 0 0 5px #0f0; }
+        .btn-outline-success:hover { background: #0f0; color: #000; box-shadow: 0 0 25px #0f0, inset 0 0 15px #0f0; text-shadow: none; font-weight: bold; }
+
+        .btn-outline-warning { color: #ff0; border-color: #ff0; box-shadow: 0 0 10px #ff0, inset 0 0 5px #ff0; text-shadow: 0 0 5px #ff0; }
+        .btn-outline-warning:hover { background: #ff0; color: #000; box-shadow: 0 0 25px #ff0, inset 0 0 15px #ff0; text-shadow: none; font-weight: bold; }
+
+        .btn-outline-danger { color: #f00; border-color: #f00; box-shadow: 0 0 10px #f00, inset 0 0 5px #f00; text-shadow: 0 0 5px #f00; }
+        .btn-outline-danger:hover { background: #f00; color: #000; box-shadow: 0 0 25px #f00, inset 0 0 15px #f00; text-shadow: none; font-weight: bold; }
+
+        .btn-outline-info { color: #0cc; border-color: #0cc; box-shadow: 0 0 10px #0cc, inset 0 0 5px #0cc; text-shadow: 0 0 5px #0cc; }
+        .btn-outline-info:hover { background: #0cc; color: #000; box-shadow: 0 0 25px #0cc, inset 0 0 15px #0cc; text-shadow: none; font-weight: bold; }
+
+        .btn-outline-secondary, .btn-outline-light { color: #fff; border-color: #fff; box-shadow: 0 0 10px #fff, inset 0 0 5px #fff; text-shadow: 0 0 5px #fff; }
+        .btn-outline-secondary:hover, .btn-outline-light:hover { background: #fff; color: #000; box-shadow: 0 0 25px #fff, inset 0 0 15px #fff; text-shadow: none; font-weight: bold; }
+
+        /* Botones de IP Rápidos Iluminados */
         .quick-ip-btn {
-            background: rgba(15, 23, 42, 0.8);
-            border: 1px solid #334155;
-            color: #cbd5e1;
-            transition: all 0.2s;
+            background: rgba(0, 20, 0, 0.8);
+            border: 1px solid #0f0;
+            color: #0f0;
+            text-shadow: 0 0 5px #0f0;
+            box-shadow: 0 0 8px rgba(0,255,0,0.4);
+            transition: all 0.3s ease;
         }
         .quick-ip-btn:hover {
-            background: #38bdf8;
-            color: #0f172a;
+            background: #0f0;
+            color: #000;
+            box-shadow: 0 0 20px #0f0, inset 0 0 10px #0f0;
+            text-shadow: none;
+            transform: scale(1.05);
             font-weight: bold;
         }
+
         .cred-badge {
-            background: rgba(15, 23, 42, 0.9);
-            border: 1px dashed #475569;
+            background: rgba(0, 10, 0, 0.9);
+            border: 1px dashed #0f0;
+            box-shadow: inset 0 0 5px rgba(0,255,0,0.3);
             font-size: 0.8rem;
+            color: #0f0 !important;
+        }
+
+        .form-control:focus {
+            background-color: #000;
+            border-color: #0f0;
+            color: #0f0;
+            box-shadow: 0 0 15px rgba(0,255,0,0.5);
         }
     </style>
 </head>
-<body class="d-flex flex-column justify-content-between">
+<body>
 
-    <!-- NAVBAR SUPERIOR -->
-    <nav class="navbar navbar-expand-lg navbar-dark bg-dark bg-opacity-50 border-bottom border-secondary px-4">
-        <div class="container-fluid">
-            <a class="navbar-brand navbar-brand-custom d-flex align-items-center gap-2" href="#">
-                <i class="bi bi-cpu-fill text-info"></i>
-                <span>SAGEMCOM</span>
-                <span class="badge bg-info text-dark fs-6 ms-2">Lab Central</span>
-            </a>
-            <div class="d-flex align-items-center gap-3">
-                <span class="text-secondary small font-monospace d-none d-md-inline"><i class="bi bi-hdd-network me-1"></i>Server: {{ server_ip }}</span>
-                <span class="badge bg-dark border border-secondary text-warning font-monospace px-3 py-2" id="liveClock">00:00:00</span>
-            </div>
-        </div>
-    </nav>
+    <!-- SCRIPT DE MATRIX RAIN BACKGROUND -->
+    <canvas id="matrixCanvas"></canvas>
+    <script>
+        const canvas = document.getElementById('matrixCanvas');
+        const ctx = canvas.getContext('2d');
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+        const matrixChars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@#$%^&*()ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜﾝ'.split('');
+        const fontSize = 16;
+        const columns = canvas.width / fontSize;
+        const drops = [];
+        for (let x = 0; x < columns; x++) drops[x] = 1;
 
-    <!-- CONTENIDO PRINCIPAL -->
-    <div class="container my-5" style="max-width: 1300px;">
+        function drawMatrix() {
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.05)';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = '#0F0';
+            ctx.font = fontSize + 'px monospace';
 
-        <!-- ENCABEZADO -->
-        <div class="text-center mb-5">
-            <h1 class="fw-bold display-5 mb-2 text-white">Plataforma Unificada de Pruebas & Homologación</h1>
-            <p class="text-secondary lead fs-6">Acceso centralizado a servidores TR-069, telemétrica de CPEs, CMTS, OLT, MikroTik Router y auditorías.</p>
-        </div>
+            for (let i = 0; i < drops.length; i++) {
+                const text = matrixChars[Math.floor(Math.random() * matrixChars.length)];
+                ctx.fillText(text, i * fontSize, drops[i] * fontSize);
+                if (drops[i] * fontSize > canvas.height && Math.random() > 0.975) drops[i] = 0;
+                drops[i]++;
+            }
+        }
+        setInterval(drawMatrix, 35);
+        window.addEventListener('resize', () => {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+        });
+    </script>
 
-        <!-- TARJETAS DE HERRAMIENTAS Y NODOS DE RED -->
-        <div class="row g-4 mb-5">
-            {% for s in services %}
-            <div class="col-md-6 col-lg-4">
-                <div class="card card-tool h-100 p-3 d-flex flex-column justify-content-between">
-                    <div>
-                        <div class="d-flex justify-content-between align-items-start mb-3">
-                            <div class="icon-box bg-{{ s.color }} bg-opacity-20 text-{{ s.color }}">
-                                <i class="bi {{ s.icon }}"></i>
+    <div class="main-wrapper d-flex flex-column justify-content-between">
+
+        <!-- NAVBAR SUPERIOR -->
+        <nav class="navbar navbar-expand-lg navbar-dark bg-dark bg-opacity-75 border-bottom border-success px-4" style="box-shadow: 0 2px 15px rgba(0,255,0,0.2);">
+            <div class="container-fluid">
+                <a class="navbar-brand navbar-brand-custom d-flex align-items-center gap-2" href="#">
+                    <i class="bi bi-cpu-fill text-success" style="text-shadow: 0 0 10px #0f0;"></i>
+                    <span>SAGEMCOM</span>
+                    <span class="badge bg-success text-dark fs-6 ms-2" style="box-shadow: 0 0 10px #0f0;">Lab Central</span>
+                </a>
+                <div class="d-flex align-items-center gap-3">
+                    <span class="text-success small font-monospace d-none d-md-inline" style="text-shadow: 0 0 5px #0f0;">
+                        <i class="bi bi-hdd-network me-1"></i>Server: {{ server_ip }}
+                    </span>
+
+                    <!-- BARRAS DE USO DE CPU Y RAM (MODIFICADAS A ROJO BRILLANTE PARA MÁXIMA VISIBILIDAD) -->
+                    <div class="d-none d-lg-flex align-items-center gap-3 font-monospace small px-3 py-1 bg-black bg-opacity-75 border border-danger rounded" style="box-shadow: 0 0 12px rgba(255,0,0,0.5);">
+                        <div style="width: 100px;">
+                            <div class="d-flex justify-content-between text-danger fw-bold" style="font-size: 0.75rem; text-shadow: 0 0 5px #f00;">
+                                <span>CPU</span><span id="cpuText">0%</span>
                             </div>
-                            <span class="badge bg-dark border border-secondary px-2 py-1 font-monospace" id="status-badge-{{ loop.index }}">
-                                <span class="status-dot dot-checking" id="dot-{{ loop.index }}"></span>
-                                <span id="text-{{ loop.index }}">Verificando...</span>
-                            </span>
+                            <div class="progress bg-dark border border-danger" style="height: 7px; box-shadow: inset 0 0 3px #f00;">
+                                <div id="cpuBar" class="progress-bar bg-danger" role="progressbar" style="width: 0%; box-shadow: 0 0 10px #f00;"></div>
+                            </div>
                         </div>
-                        <h5 class="fw-bold text-white mb-1">{{ s.name }}</h5>
-                        <p class="text-secondary small mb-2">{{ s.description }}</p>
-
-                        <!-- CREDENCIALES DE ACCESO EN CASO DE EXISTIR -->
-                        {% if s.user %}
-                        <div class="cred-badge p-2 rounded mb-3 text-warning font-monospace d-flex justify-content-between align-items-center">
-                            <span><i class="bi bi-person-fill text-secondary me-1"></i><strong>{{ s.user }}</strong></span>
-                            <span><i class="bi bi-key-fill text-secondary me-1"></i><strong>{{ s.pass }}</strong></span>
+                        <div style="width: 100px;">
+                            <div class="d-flex justify-content-between text-danger fw-bold" style="font-size: 0.75rem; text-shadow: 0 0 5px #f00;">
+                                <span>RAM</span><span id="ramText">0%</span>
+                            </div>
+                            <div class="progress bg-dark border border-danger" style="height: 7px; box-shadow: inset 0 0 3px #f00;">
+                                <div id="ramBar" class="progress-bar bg-danger" role="progressbar" style="width: 0%; box-shadow: 0 0 10px #f00;"></div>
+                            </div>
                         </div>
-                        {% endif %}
                     </div>
-                    <div>
-                        <hr class="border-secondary opacity-25 my-2">
-                        <div class="d-flex justify-content-between align-items-center">
-                            <span class="text-info font-monospace small"><i class="bi bi-hdd-stack me-1"></i>{{ s.host }}:{{ s.port }}</span>
-                            <a href="{{ s.url }}" target="_blank" class="btn btn-sm btn-outline-{{ s.color }} fw-bold px-3">
-                                Abrir <i class="bi bi-box-arrow-up-right ms-1"></i>
-                            </a>
+
+                    <!-- BOTÓN DE REBOOT AL SERVIDOR -->
+                    <button onclick="triggerReboot()" class="btn btn-sm btn-outline-danger fw-bold px-3 py-1 font-monospace d-flex align-items-center gap-1" title="Reiniciar Servidor (Reboot)">
+                        <i class="bi bi-power"></i> REBOOT
+                    </button>
+
+                    <span class="badge bg-dark border border-success text-success font-monospace px-3 py-2" id="liveClock" style="box-shadow: inset 0 0 5px #0f0, 0 0 8px #0f0;">
+                        00:00:00
+                    </span>
+                </div>
+            </div>
+        </nav>
+
+        <!-- CONTENIDO PRINCIPAL -->
+        <div class="container my-5" style="max-width: 1300px;">
+
+            <!-- ENCABEZADO -->
+            <div class="text-center mb-5">
+                <h1 class="fw-bold display-5 mb-2 neon-title">Plataforma Unificada de Pruebas & Homologación</h1>
+                <p class="text-success lead fs-6 font-monospace" style="text-shadow: 0 0 5px rgba(0,255,0,0.5);">
+                    >_ Acceso centralizado a servidores TR-069, telemétrica de CPEs, CMTS, OLT, MikroTik Router y auditorías.
+                </p>
+            </div>
+
+            <!-- TARJETAS DE HERRAMIENTAS Y NODOS DE RED -->
+            <div class="row g-4 mb-5">
+                {% for s in services %}
+                <div class="col-md-6 col-lg-4">
+                    <div class="card card-tool h-100 p-3 d-flex flex-column justify-content-between">
+                        <div>
+                            <div class="d-flex justify-content-between align-items-start mb-3">
+                                <div class="icon-box border border-{{ s.color }} text-{{ s.color }}" style="box-shadow: 0 0 15px currentColor, inset 0 0 10px currentColor; background: rgba(0,0,0,0.5);">
+                                    <i class="bi {{ s.icon }}"></i>
+                                </div>
+                                <span class="badge bg-dark border border-secondary px-2 py-1 font-monospace" id="status-badge-{{ loop.index }}">
+                                    <span class="status-dot dot-checking" id="dot-{{ loop.index }}"></span>
+                                    <span id="text-{{ loop.index }}">Verificando...</span>
+                                </span>
+                            </div>
+                            <h5 class="fw-bold text-white mb-1" style="text-shadow: 0 0 5px #fff;">{{ s.name }}</h5>
+                            <p class="text-light small mb-2" style="opacity: 0.8;">{{ s.description }}</p>
+
+                            <!-- CREDENCIALES DE ACCESO EN CASO DE EXISTIR -->
+                            {% if s.user %}
+                            <div class="cred-badge p-2 rounded mb-3 font-monospace d-flex justify-content-between align-items-center">
+                                <span><i class="bi bi-person-fill text-success me-1"></i><strong>{{ s.user }}</strong></span>
+                                <span><i class="bi bi-key-fill text-success me-1"></i><strong>{{ s.pass }}</strong></span>
+                            </div>
+                            {% endif %}
+                        </div>
+                        <div>
+                            <hr class="border-success opacity-50 my-2" style="box-shadow: 0 0 5px #0f0;">
+                            <div class="d-flex justify-content-between align-items-center">
+                                <span class="text-info font-monospace small" style="text-shadow: 0 0 5px #0ff;"><i class="bi bi-hdd-stack me-1"></i>{{ s.host }}:{{ s.port }}</span>
+                                <a href="{{ s.url }}" target="_blank" class="btn btn-sm btn-outline-{{ s.color }} fw-bold px-3">
+                                    Abrir <i class="bi bi-box-arrow-up-right ms-1"></i>
+                                </a>
+                            </div>
                         </div>
                     </div>
                 </div>
+                {% endfor %}
             </div>
-            {% endfor %}
+
+            <!-- PANEL DE UTILIDADES Y ACCESOS RÁPIDOS -->
+            <div class="row g-4 pb-5">
+
+                <!-- ACCESO RÁPIDO A CPEs -->
+                <div class="col-md-7">
+                    <div class="card card-tool p-4 h-100">
+                        <h5 class="fw-bold text-success mb-3" style="text-shadow: 0 0 8px #0f0;"><i class="bi bi-router me-2"></i>Gateways de Prueba LAN / DOCSIS</h5>
+                        <p class="text-light small mb-3">Puertas de enlace predeterminadas para ingresar a la GUI local de los módems/routers en prueba:</p>
+                        <div class="d-flex flex-wrap gap-2">
+                            <a href="http://192.168.1.1" target="_blank" class="btn quick-ip-btn btn-sm font-monospace">🔗 192.168.1.1 (LAN Standard)</a>
+                            <a href="http://192.168.0.1" target="_blank" class="btn quick-ip-btn btn-sm font-monospace">🔗 192.168.0.1 (DOCSIS Default)</a>
+                            <a href="http://192.168.100.1" target="_blank" class="btn quick-ip-btn btn-sm font-monospace">🔗 192.168.100.1 (CableModem Status)</a>
+                            <a href="http://192.168.35.1" target="_blank" class="btn quick-ip-btn btn-sm font-monospace">🔗 192.168.35.1 (Lab Gateway)</a>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- TEST DE PING RÁPIDO -->
+                <div class="col-md-5">
+                    <div class="card card-tool p-4 h-100">
+                        <h5 class="fw-bold text-info mb-2" style="text-shadow: 0 0 8px #0ff;"><i class="bi bi-terminal me-2"></i>Ping de Conectividad Rápido</h5>
+                        <p class="text-light small mb-3">Comprueba respuesta ICMP hacia cualquier dispositivo del laboratorio:</p>
+                        <form id="pingForm" class="input-group">
+                            <input type="text" id="pingIp" class="form-control bg-dark text-success border-success font-monospace" placeholder="Ej: 192.168.35.4" required>
+                            <button type="submit" class="btn btn-outline-info fw-bold">Probar</button>
+                        </form>
+                        <div id="pingResult" class="mt-3 font-monospace small text-warning" style="display: none; text-shadow: 0 0 5px currentColor;"></div>
+                    </div>
+                </div>
+
+            </div>
+
         </div>
 
-        <!-- PANEL DE UTILIDADES Y ACCESOS RÁPIDOS -->
-        <div class="row g-4">
+        <!-- FOOTER -->
+        <footer class="text-center py-3 border-top border-success bg-dark bg-opacity-75 text-success font-monospace small" style="box-shadow: 0 -2px 15px rgba(0,255,0,0.2); text-shadow: 0 0 5px #0f0;">
+            >_ Sagemcom Broadband Lab Hub &copy; 2026 — Plataforma Unificada de Homologación & Telemetría
+        </footer>
 
-            <!-- ACCESO RÁPIDO A CPEs -->
-            <div class="col-md-7">
-                <div class="card card-tool p-4 h-100">
-                    <h5 class="fw-bold text-info mb-3"><i class="bi bi-router me-2"></i>Gateways de Prueba LAN / DOCSIS</h5>
-                    <p class="text-secondary small mb-3">Puertas de enlace predeterminadas para ingresar a la GUI local de los módems/routers en prueba:</p>
-                    <div class="d-flex flex-wrap gap-2">
-                        <a href="http://192.168.1.1" target="_blank" class="btn quick-ip-btn btn-sm font-monospace">🔗 192.168.1.1 (LAN Standard)</a>
-                        <a href="http://192.168.0.1" target="_blank" class="btn quick-ip-btn btn-sm font-monospace">🔗 192.168.0.1 (DOCSIS Default)</a>
-                        <a href="http://192.168.100.1" target="_blank" class="btn quick-ip-btn btn-sm font-monospace">🔗 192.168.100.1 (CableModem Status)</a>
-                        <a href="http://192.168.35.1" target="_blank" class="btn quick-ip-btn btn-sm font-monospace">🔗 192.168.35.1 (Lab Gateway)</a>
-                    </div>
-                </div>
-            </div>
-
-            <!-- TEST DE PING RÁPIDO -->
-            <div class="col-md-5">
-                <div class="card card-tool p-4 h-100">
-                    <h5 class="fw-bold text-info mb-2"><i class="bi bi-terminal me-2"></i>Ping de Conectividad Rápido</h5>
-                    <p class="text-secondary small mb-3">Comprueba respuesta ICMP hacia cualquier dispositivo del laboratorio:</p>
-                    <form id="pingForm" class="input-group">
-                        <input type="text" id="pingIp" class="form-control bg-dark text-white border-secondary font-monospace" placeholder="Ej: 192.168.35.4" required>
-                        <button type="submit" class="btn btn-info fw-bold">Probar</button>
-                    </form>
-                    <div id="pingResult" class="mt-3 font-monospace small text-warning" style="display: none;"></div>
-                </div>
-            </div>
-
-        </div>
-
-    </div>
-
-    <!-- FOOTER -->
-    <footer class="text-center py-3 border-top border-secondary bg-dark bg-opacity-50 text-secondary small">
-        Sagemcom Broadband Lab Hub &copy; 2026 — Plataforma Unificada de Homologación & Telemetría
-    </footer>
+    </div> <!-- FIN WRAPPER -->
 
     <!-- JS BOOTSTRAP Y LÓGICA DE MONITOREO EN TIEMPO REAL -->
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
@@ -358,6 +513,39 @@ HTML_TEMPLATE = """
         setInterval(updateClock, 1000);
         updateClock();
 
+        // Función para reiniciar el servidor Debian vía API
+        function triggerReboot() {
+            if (confirm("⚠️ ¿ESTÁS SEGURO DE REINICIAR EL SERVIDOR LINUX? El sistema se apagará y reiniciará inmediatamente.")) {
+                fetch('/api/reboot', { method: 'POST' })
+                    .then(res => res.json())
+                    .then(data => {
+                        alert(data.message || "Comando de reinicio enviado.");
+                    })
+                    .catch(() => {
+                        alert("Se envió la orden de reinicio. El servidor se está reiniciando...");
+                    });
+            }
+        }
+
+        // Actualizar métricas de CPU y RAM del servidor Debian
+        function updateSystemStats() {
+            fetch('/api/system_stats')
+                .then(res => res.json())
+                .then(data => {
+                    const cpu = data.cpu || 0;
+                    const ram = data.ram || 0;
+
+                    document.getElementById('cpuText').textContent = cpu + '%';
+                    document.getElementById('cpuBar').style.width = cpu + '%';
+
+                    document.getElementById('ramText').textContent = ram + '%';
+                    document.getElementById('ramBar').style.width = ram + '%';
+                })
+                .catch(() => {});
+        }
+        setInterval(updateSystemStats, 2500);
+        updateSystemStats();
+
         // Estado visual de una tarjeta
         function setStatus(id, state) {
             const dot = document.getElementById('dot-' + id);
@@ -368,19 +556,21 @@ HTML_TEMPLATE = """
                 dot.className = "status-dot dot-online";
                 text.textContent = "ONLINE";
                 text.style.color = "#10b981";
+                text.style.textShadow = "0 0 8px #10b981";
             } else if (state === 'offline') {
                 dot.className = "status-dot dot-offline";
                 text.textContent = "OFFLINE";
                 text.style.color = "#ef4444";
+                text.style.textShadow = "0 0 8px #ef4444";
             } else {
                 dot.className = "status-dot dot-offline";
                 text.textContent = "ERROR";
                 text.style.color = "#f59e0b";
+                text.style.textShadow = "0 0 8px #f59e0b";
             }
         }
 
         // Verificación de estado de los servicios (HealthCheck multihost/puerto)
-        // Con timeout de 5 s: ninguna tarjeta puede quedarse en "Verificando..."
         function checkServiceStatus(id, host, port) {
             const ctrl = new AbortController();
             const timer = setTimeout(() => ctrl.abort(), 5000);
@@ -396,7 +586,6 @@ HTML_TEMPLATE = """
         }
 
         // Ejecutar chequeo de estado de todos los equipos al cargar y cada 15 segundos
-        // (se usa loop.index como identificador único de cada tarjeta)
         function runAllStatusChecks() {
             {% for s in services %}
             checkServiceStatus('{{ loop.index }}', '{{ s.host }}', {{ s.port }});
@@ -441,6 +630,61 @@ HTML_TEMPLATE = """
 @app.route('/')
 def index():
     return render_template_string(HTML_TEMPLATE, server_ip=SERVER_IP, services=SERVICES)
+
+
+@app.route('/api/system_stats')
+def api_system_stats():
+    """Calcula y retorna el porcentaje de uso de CPU y RAM nativo de Linux (Debian)."""
+    # 1. Calcular RAM usando /proc/meminfo
+    mem_total = 0
+    mem_available = 0
+    try:
+        with open('/proc/meminfo', 'r') as f:
+            for line in f:
+                if line.startswith('MemTotal:'):
+                    mem_total = int(line.split()[1])
+                elif line.startswith('MemAvailable:'):
+                    mem_available = int(line.split()[1])
+        ram_used = mem_total - mem_available
+        ram_percent = round((ram_used / mem_total) * 100, 1) if mem_total > 0 else 0
+    except Exception:
+        ram_percent = 0
+
+    # 2. Calcular CPU usando /proc/stat
+    def read_cpu():
+        with open('/proc/stat', 'r') as f:
+            line = f.readline()
+        fields = [float(x) for x in line.split()[1:]]
+        idle = fields[3]
+        total = sum(fields)
+        return idle, total
+
+    try:
+        idle1, total1 = read_cpu()
+        time.sleep(0.1)
+        idle2, total2 = read_cpu()
+        total_delta = total2 - total1
+        idle_delta = idle2 - idle1
+        cpu_percent = round(((total_delta - idle_delta) / total_delta) * 100, 1) if total_delta > 0 else 0
+    except Exception:
+        cpu_percent = 0
+
+    return jsonify({"cpu": cpu_percent, "ram": ram_percent})
+
+
+@app.route('/api/reboot', methods=['POST'])
+def api_reboot():
+    """Ejecuta el reinicio del servidor Debian mediante init 6 / reboot."""
+    try:
+        # Nota: Asegúrate de que el usuario que ejecuta el script Flask tenga permisos sudo sin password para reboot, o ejecútalo con privilegios adecuados.
+        subprocess.Popen(["sudo", "reboot"])
+        return jsonify({"success": True, "message": "Orden de reinicio enviada al servidor."})
+    except Exception as e:
+        try:
+            subprocess.Popen(["sudo", "init", "6"])
+            return jsonify({"success": True, "message": "Orden init 6 enviada al servidor."})
+        except Exception as ex:
+            return jsonify({"success": False, "message": f"Error al intentar reiniciar: {ex}"}), 500
 
 
 @app.route('/api/check_port')
