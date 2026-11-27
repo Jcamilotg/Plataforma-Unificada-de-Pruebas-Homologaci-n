@@ -8,6 +8,7 @@ import csv
 import io
 from datetime import datetime
 from flask import Flask, render_template_string, jsonify, request, Response
+from concurrent.futures import ThreadPoolExecutor
 
 # Librerías para generación de Excel e incrustación de gráficos
 import openpyxl
@@ -172,10 +173,16 @@ CABLE_MODEM_SERVICES = [
 
 
 def check_ping(ip):
+    if not ip or str(ip).strip() in ("N/A", "None", "0.0.0.0", ""):
+        return False
     try:
-        param = "-n" if platform.system().lower() == "windows" else "-c"
-        command = ["ping", param, "1", "-W", "1", ip]
-        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        command = ["ping", "-n", "-c", "3", "-i", "0.2", "-W", "1", str(ip).strip()]
+        result = subprocess.run(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=4
+        )
         return result.returncode == 0
     except Exception:
         return False
@@ -227,38 +234,77 @@ def process_device_status(cursor, host_key, status):
 
 
 def snmp_poller_background():
+    cycle_count = 0
     while True:
+        start_time = time.time()
+        run_full_snmp = (cycle_count % 6 == 0)  # OIDs completos cada 60s
+
         conn = get_snmp_db()
         cursor = conn.cursor()
 
+        with MONITORED_LOCK:
+            monitored_set = set(MONITORED_TARGETS)
+
+        # 1. Reunir todas las IPs monitoreadas (Infraestructura, CM y ONTs)
+        targets_to_ping = {}
         for host in SNMP_HOSTS:
-            ip = host["ip"]
-            comm = host["community"]
+            if host["name"] in monitored_set:
+                targets_to_ping[host["name"]] = host["ip"]
+
+        ont_rows = []
+        try:
+            acs_conn = get_acs_db()
+            acs_cursor = acs_conn.cursor()
+            acs_cursor.execute("SELECT serial_number, ip_data, ip_address, status FROM devices")
+            ont_rows = acs_cursor.fetchall()
+            acs_conn.close()
+            for ont in ont_rows:
+                serial = ont["serial_number"]
+                invalid_ips = ("", "N/A", "None", "0.0.0.0")
+                ip_data = str(ont["ip_data"] or "").strip()
+                ip_addr = str(ont["ip_address"] or "").strip()
+                ont_ip = ip_data if ip_data not in invalid_ips else (ip_addr if ip_addr not in invalid_ips else "")
+
+                if serial in monitored_set and ont_ip:
+                    targets_to_ping[serial] = ont_ip
+
+        except Exception:
+            pass
+
+        # 2. Ejecutar todos los Pings en paralelo (~1.4s máximo en total)
+        ping_results = {}
+        if targets_to_ping:
+            with ThreadPoolExecutor(max_workers=20) as executor:
+                future_map = {executor.submit(check_ping, ip): name for name, ip in targets_to_ping.items()}
+                for future, name in future_map.items():
+                    try:
+                        ping_results[name] = future.result()
+                    except Exception:
+                        ping_results[name] = False
+
+        # 3. Guardar resultados de Infraestructura y Cable Módems
+        for host in SNMP_HOSTS:
             name = host["name"]
-            htype = host["type"]
-
-            with MONITORED_LOCK:
-                is_monitored = name in MONITORED_TARGETS
-
-            if not is_monitored:
+            if name not in monitored_set:
                 continue
 
+            ip = host["ip"]
+            comm = host["community"]
+            htype = host["type"]
+            is_reachable = ping_results.get(name, False)
+            status = "Online" if is_reachable else "Offline"
+
             if htype == "ping":
-                is_up = check_ping(ip)
-                status = "Online" if is_up else "Offline"
                 sys_descr = "Infraestructura (Monitoreo por Ping)"
                 uptime, serial, temp = "N/A", "N/A", "N/A"
             else:
-                is_reachable = check_ping(ip)
                 if is_reachable:
                     sys_descr = query_snmp(ip, comm, "1.3.6.1.2.1.1.1.0")
                     uptime = query_snmp(ip, comm, "1.3.6.1.2.1.1.3.0")
                     serial = query_snmp(ip, comm, "1.3.6.1.2.1.69.1.1.4.0")
                     temp = query_snmp(ip, comm, "1.3.6.1.2.1.2.2.1.6.2")
-                    status = "Online" if (sys_descr != "N/A" or uptime != "N/A") else "Offline"
                 else:
                     sys_descr, uptime, serial, temp = "N/A", "N/A", "N/A", "N/A"
-                    status = "Offline"
 
             process_device_status(cursor, name, status)
 
@@ -275,7 +321,7 @@ def snmp_poller_background():
                     last_check=datetime('now', 'localtime');
             """, (name, ip, sys_descr, uptime, serial, temp, status))
 
-            if htype == "cm" and status == "Online":
+            if htype == "cm" and is_reachable and run_full_snmp:
                 for svc_name, oid_val in CABLE_MODEM_SERVICES:
                     val = query_snmp(ip, comm, oid_val)
                     cursor.execute("""
@@ -287,30 +333,23 @@ def snmp_poller_background():
                             last_check=datetime('now', 'localtime');
                     """, (name, svc_name, oid_val, val))
 
-        try:
-            acs_conn = get_acs_db()
-            acs_cursor = acs_conn.cursor()
-            acs_cursor.execute("SELECT serial_number, status FROM devices")
-            onts = acs_cursor.fetchall()
-            acs_conn.close()
-
-            for ont in onts:
-                serial = ont["serial_number"]
-                with MONITORED_LOCK:
-                    is_monitored = serial in MONITORED_TARGETS
-
-                if not is_monitored:
-                    continue
-
+        # 4. Guardar resultados de ONTs (TR-069)
+        for ont in ont_rows:
+            serial = ont["serial_number"]
+            if serial not in monitored_set:
+                continue
+            if serial in ping_results:
+                status = "Online" if ping_results[serial] else "Offline"
+            else:
                 status = ont["status"] or "Offline"
-                process_device_status(cursor, serial, status)
-        except Exception:
-            pass
+            process_device_status(cursor, serial, status)
 
         conn.commit()
         conn.close()
-        time.sleep(10)
 
+        cycle_count += 1
+        elapsed = time.time() - start_time
+        time.sleep(max(1.0, 10.0 - elapsed))
 
 threading.Thread(target=snmp_poller_background, daemon=True).start()
 
@@ -1102,9 +1141,27 @@ def api_tr069():
                ip_data, ip_mgmt, ip_iptv, ip_voip, dns_servers, ip_address
         FROM devices ORDER BY last_inform DESC
     """)
-    rows = cursor.fetchall()
+    rows = [dict(row) for row in cursor.fetchall()]
     conn.close()
-    return jsonify([dict(row) for row in rows])
+
+    with MONITORED_LOCK:
+        monitored_copy = set(MONITORED_TARGETS)
+
+    if monitored_copy:
+        s_conn = get_snmp_db()
+        s_cursor = s_conn.cursor()
+        for r in rows:
+            if r["serial_number"] in monitored_copy:
+                s_cursor.execute("""
+                    SELECT status FROM device_history 
+                    WHERE host_name = ? ORDER BY id DESC LIMIT 1
+                """, (r["serial_number"],))
+                last_h = s_cursor.fetchone()
+                if last_h:
+                    r["status"] = last_h["status"]
+        s_conn.close()
+
+    return jsonify(rows)
 
 
 @app.route('/api/sentinel/snmp')
@@ -1535,4 +1592,4 @@ def export_metrics_excel(host_name):
 
 if __name__ == '__main__':
     print("Iniciando CPE Sentinel Web (con Caché Instantánea de Walk) en puerto 9035...")
-    app.run(host='0.0.0.0', port=9035, debug=True, threaded=True)
+    app.run(host='0.0.0.0', port=9035, debug=False, threaded=True)
