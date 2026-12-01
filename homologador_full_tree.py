@@ -19,7 +19,7 @@ DB_PATH = "homologador_tree.db"
 # Segundos mínimos entre un Connection Request y el siguiente
 MIN_INTERVAL = 1.5
 # Segundos máximos de espera por la respuesta de un nodo
-NODE_TIMEOUT = 15.0
+NODE_TIMEOUT = 30.0
 
 # --- PERFILES DE HOMOLOGACIÓN BBF ---
 TR_PROFILES = {
@@ -332,7 +332,7 @@ def orchestrator_cycle(last_request_time):
         for row in cursor.fetchall():
             if row['req_start_time'] is not None and (now - row['req_start_time']) > NODE_TIMEOUT:
                 cursor.execute(
-                    "UPDATE test_results SET status='FAIL', param_value='TIMEOUT (>15s)', "
+                    "UPDATE test_results SET status='FAIL', param_value='TIMEOUT (>30s)', "
                     "param_type='N/A', response_ms=? WHERE id=?",
                     (NODE_TIMEOUT * 1000, row['id'])
                 )
